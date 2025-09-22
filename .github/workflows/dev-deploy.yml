@@ -1,0 +1,137 @@
+name: Deploy to Development
+
+on:
+  push:
+    branches:
+      - devops
+  workflow_dispatch:
+
+env:
+  NODE_VERSION: 20
+
+jobs:
+  # test:
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - name: Checkout code
+  #       uses: actions/checkout@v4
+
+  #     - name: Setup Node.js
+  #       uses: actions/setup-node@v4
+  #       with:
+  #         node-version: ${{ env.NODE_VERSION }}
+  #         cache: 'npm'
+
+  #     - name: Install dependencies
+  #       run: npm ci
+
+  #     - name: Generate Prisma client
+  #       run: npx prisma generate
+
+  #     - name: Run tests
+  #       run: npm test || echo "No tests defined"
+
+  #     - name: Lint code
+  #       run: npm run lint || echo "No lint script"
+
+  build-and-push-image:
+    # needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: pos-backend
+          IMAGE_TAG: dev
+          DATABASE_URL: ${{ secrets.DEV_DATABASE_URL }}
+          JWT_SECRET: ${{ secrets.DEV_JWT_SECRET }}
+          NODE_ENV: ${{ secrets.DEV_NODE_ENV }}
+          RESET_PASSWORD_SECRET: ${{ secrets.DEV_RESET_PASSWORD_SECRET }}
+          EMAIL_USER: ${{ secrets.DEV_EMAIL_USER }}
+          EMAIL_PASS: ${{ secrets.DEV_EMAIL_PASS }}
+          CORS_ORIGIN: ${{ secrets.DEV_CORS_ORIGIN }}
+        run: |
+          docker build \
+            --build-arg DATABASE_URL="$DATABASE_URL" \
+            --build-arg JWT_SECRET="$JWT_SECRET" \
+            --build-arg NODE_ENV="$NODE_ENV" \
+            --build-arg RESET_PASSWORD_SECRET="$RESET_PASSWORD_SECRET" \
+            --build-arg EMAIL_USER="$EMAIL_USER" \
+            --build-arg EMAIL_PASS="$EMAIL_PASS" \
+            --build-arg CORS_ORIGIN="$CORS_ORIGIN" \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+  
+  deploy-to-ec2:
+    needs: [build-and-push-image]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Configure SSH for EC2
+        env:
+          EC2_USER: ${{ secrets.SSH_USERNAME }}
+          EC2_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+
+      - name: Copy deploy scripts to EC2
+        env:
+          EC2_USER: ${{ secrets.SSH_USERNAME }}
+          EC2_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          scp -o StrictHostKeyChecking=no deploy_scripts/*.sh $EC2_USER@$EC2_HOST:~/
+
+      - name: Execute deploy script on EC2
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REPOSITORY:  pos-backend
+          IMAGE_TAG: dev
+          AWS_REGION: ap-south-1
+          HOST_PORT: 3006
+          ENVIRONMENT: dev
+          EC2_USER: ${{ secrets.SSH_USERNAME }}
+          EC2_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          ssh -o StrictHostKeyChecking=no $EC2_USER@$EC2_HOST << EOF
+            chmod +x ~/deploy.sh
+            ~/deploy.sh $REGISTRY $REPOSITORY $IMAGE_TAG $AWS_REGION $HOST_PORT $ENVIRONMENT
+          EOF
+
+      - name: Clean up unused images on EC2
+        env:
+          EC2_USER: ${{ secrets.SSH_USERNAME }}
+          EC2_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          ssh -o StrictHostKeyChecking=no $EC2_USER@$EC2_HOST << EOF
+            sudo docker system prune -f
+          EOF
